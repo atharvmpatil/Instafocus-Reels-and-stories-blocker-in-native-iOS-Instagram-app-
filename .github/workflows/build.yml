@@ -26,7 +26,7 @@ jobs:
           cat << 'EOF' > control
           Package: com.custom.instafocus
           Name: InstaFocus
-          Version: 1.0.0
+          Version: 1.0.1
           Architecture: iphoneos-arm64
           Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
           Maintainer: You
@@ -51,6 +51,8 @@ jobs:
 
           cat << 'EOF' > Tweak.x
           #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <substrate.h>
 
           // ================= CONFIGURATION =================
           #define HIDE_REELS_AND_EXPLORE_TABS YES
@@ -77,6 +79,57 @@ jobs:
           @interface IGMainFeedViewController : UIViewController
           @end
 
+          // --- 1. Sideload & Beta Crash Bypass ---
+          // Spoof original Instagram bundle ID so internal checks & keychain don't crash
+          %hook NSBundle
+          - (NSString *)bundleIdentifier {
+              if (self == [NSBundle mainBundle]) {
+                  return @"com.burbn.instagram";
+              }
+              return %orig;
+          }
+          %end
+
+          // Block Instagram's TestFlight Beta popup & forced exit
+          %hook UIAlertController
+          + (instancetype)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(UIAlertControllerStyle)preferredStyle {
+              NSString *combined = [NSString stringWithFormat:@"%@ %@", title ?: @"", message ?: @""].lowercaseString;
+              if ([combined containsString:@"beta"] || [combined containsString:@"expired"] || [combined containsString:@"testflight"]) {
+                  return nil;
+              }
+              return %orig;
+          }
+          %end
+
+          %hook UIViewController
+          - (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+              if (!viewControllerToPresent) {
+                  if (completion) completion();
+                  return;
+              }
+              %orig;
+          }
+          %end
+
+          // Neutralize intentional exit/abort calls from integrity/beta expiration checks
+          static void (*orig_exit)(int);
+          static void hooked_exit(int status) {
+              // Ignore non-zero forced exits during startup checks
+              if (status != 0) return;
+              orig_exit(status);
+          }
+
+          static void (*orig_abort)(void);
+          static void hooked_abort(void) {
+              return;
+          }
+
+          %ctor {
+              MSHookFunction((void *)exit, (void *)hooked_exit, (void **)&orig_exit);
+              MSHookFunction((void *)abort, (void *)hooked_abort, (void **)&orig_abort);
+          }
+
+          // --- 2. Distraction Blocker ---
           static BOOL isBlockedTabIdentifier(NSString *ident) {
               if (!ident) return NO;
               NSString *lower = ident.lowercaseString;
@@ -191,7 +244,7 @@ jobs:
                -f .theos/obj/InstaFocus.dylib \
                -n "InstaFocus" \
                -b "com.custom.instafocus" \
-               -u -w -e --overwrite
+               -u -w -e -g --overwrite
 
       - name: Upload Finished IPA
         uses: actions/upload-artifact@v4
