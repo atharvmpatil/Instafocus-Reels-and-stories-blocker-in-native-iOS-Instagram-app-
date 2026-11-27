@@ -333,7 +333,7 @@ jobs:
                -o InstaFocus.ipa \
                -f .theos/obj/InstaFocus.dylib \
                -n "InstaFocus" \
-               -b "com.custom.instafocus" \
+               -b "com.burbn.instagram.instafocus" \
                -u -w -e --overwrite
 
       - name: Upload Finished IPA
