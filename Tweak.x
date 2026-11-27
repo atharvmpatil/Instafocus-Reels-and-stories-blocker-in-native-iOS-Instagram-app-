@@ -7,6 +7,24 @@
 #define HIDE_ENTIRE_FEED            NO   // Change to YES to wipe Home feed posts completely
 // =================================================
 
+@interface IGTabBarButton : UIView
+@end
+
+@interface UITabBarButton : UIView
+@end
+
+@interface IGStoryTraySectionController : NSObject
+@end
+
+@interface IGStoryTrayCollectionViewCell : UICollectionViewCell
+@end
+
+@interface IGSundialFeedViewController : UIViewController
+@end
+
+@interface IGMainFeedViewController : UIViewController
+@end
+
 static BOOL isBlockedTabIdentifier(NSString *ident) {
     if (!ident) return NO;
     NSString *lower = ident.lowercaseString;
