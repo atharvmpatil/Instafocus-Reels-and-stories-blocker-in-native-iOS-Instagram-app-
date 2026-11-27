@@ -26,7 +26,7 @@ jobs:
           cat << 'EOF' > control
           Package: com.custom.instafocus
           Name: InstaFocus
-          Version: 1.0.3
+          Version: 1.0.4
           Architecture: iphoneos-arm64
           Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
           Maintainer: You
@@ -81,12 +81,25 @@ jobs:
           @interface IGMainFeedViewController : UIViewController
           @end
 
-          // --- 1. Fix Sideload Keychain Persistence (Stops Logout on App Close) ---
+          // --- 1. Fix Login Persistence (App Groups + Keychain) ---
+          %hook NSFileManager
+          - (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+              NSURL *orig = %orig;
+              if (orig) return orig;
+              // Redirect blocked Meta App Group storage to a local folder inside this app's sandbox
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+              NSString *baseDir = paths.firstObject;
+              NSString *safeGroup = groupIdentifier ?: @"default_group";
+              NSString *groupPath = [[baseDir stringByAppendingPathComponent:@"AppGroups"] stringByAppendingPathComponent:safeGroup];
+              [[NSFileManager defaultManager] createDirectoryAtPath:groupPath withIntermediateDirectories:YES attributes:nil error:nil];
+              return [NSURL fileURLWithPath:groupPath isDirectory:YES];
+          }
+          %end
+
           static CFDictionaryRef sanitizeKeychainQuery(CFDictionaryRef query) {
               if (!query) return NULL;
               CFMutableDictionaryRef mutableQuery = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, query);
               if (mutableQuery) {
-                  // Strip Meta's hardcoded TeamID access group so iOS saves tokens to this app's default keychain
                   CFDictionaryRemoveValue(mutableQuery, kSecAttrAccessGroup);
               }
               return mutableQuery;
@@ -126,10 +139,26 @@ jobs:
               return status;
           }
 
-          // --- 2. Kill TestFlight Beta Check & Forced Crash ---
+          // --- 2. Kill "Update Instagram Beta" / TestFlight Detection ---
           %hook NSBundle
+          - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext {
+              // Hide AltStore's embedded.mobileprovision so Instagram thinks this is an App Store build
+              if (([name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) ||
+                  [name isEqualToString:@"embedded.mobileprovision"]) {
+                  return nil;
+              }
+              return %orig;
+          }
+
+          - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)ext {
+              if (([name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) ||
+                  [name isEqualToString:@"embedded.mobileprovision"]) {
+                  return nil;
+              }
+              return %orig;
+          }
+
           - (NSURL *)appStoreReceiptURL {
-              // Pretend receipt is a normal App Store receipt instead of sandboxReceipt (TestFlight)
               NSURL *orig = %orig;
               if (orig && [orig.lastPathComponent isEqualToString:@"sandboxReceipt"]) {
                   return [[orig URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"receipt"];
@@ -138,23 +167,28 @@ jobs:
           }
           %end
 
-          %hook UIAlertController
-          + (instancetype)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(UIAlertControllerStyle)preferredStyle {
-              NSString *combined = [NSString stringWithFormat:@"%@ %@", title ?: @"", message ?: @""].lowercaseString;
-              if ([combined containsString:@"beta"] || [combined containsString:@"expired"] || [combined containsString:@"testflight"]) {
-                  return nil;
+          static BOOL viewContainsBetaText(UIView *view) {
+              if (!view) return NO;
+              if ([view isKindOfClass:[UILabel class]]) {
+                  NSString *txt = ((UILabel *)view).text.lowercaseString;
+                  if ([txt containsString:@"instagram beta"] || [txt containsString:@"using testflight"]) {
+                      return YES;
+                  }
               }
-              return %orig;
+              for (UIView *sub in view.subviews) {
+                  if (viewContainsBetaText(sub)) return YES;
+              }
+              return NO;
           }
-          %end
 
           %hook UIViewController
-          - (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
-              if (!viewControllerToPresent) {
-                  if (completion) completion();
-                  return;
-              }
+          - (void)viewDidAppear:(BOOL)animated {
               %orig;
+              NSString *cls = NSStringFromClass([self class]).lowercaseString;
+              if ([cls containsString:@"dogfood"] || [cls containsString:@"beta"] || [cls containsString:@"testflight"] || viewContainsBetaText(self.view)) {
+                  [self dismissViewControllerAnimated:NO completion:nil];
+                  self.view.hidden = YES;
+              }
           }
           %end
 
@@ -300,7 +334,7 @@ jobs:
                -f .theos/obj/InstaFocus.dylib \
                -n "InstaFocus" \
                -b "com.custom.instafocus" \
-               -u -w -e -g --overwrite
+               -u -w -e --overwrite
 
       - name: Upload Finished IPA
         uses: actions/upload-artifact@v4
