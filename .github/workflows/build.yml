@@ -26,7 +26,7 @@ jobs:
           cat << 'EOF' > control
           Package: com.custom.instafocus
           Name: InstaFocus
-          Version: 1.0.2
+          Version: 1.0.3
           Architecture: iphoneos-arm64
           Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
           Maintainer: You
@@ -44,7 +44,7 @@ jobs:
           TWEAK_NAME = InstaFocus
           InstaFocus_FILES = Tweak.x
           InstaFocus_CFLAGS = -fobjc-arc
-          InstaFocus_FRAMEWORKS = UIKit Foundation
+          InstaFocus_FRAMEWORKS = UIKit Foundation Security
 
           include $(THEOS_MAKE_PATH)/tweak.mk
           EOF
@@ -52,7 +52,9 @@ jobs:
           cat << 'EOF' > Tweak.x
           #import <UIKit/UIKit.h>
           #import <Foundation/Foundation.h>
+          #import <Security/Security.h>
           #import <substrate.h>
+          #import <unistd.h>
 
           // ================= CONFIGURATION =================
           #define HIDE_REELS_AND_EXPLORE_TABS YES
@@ -79,7 +81,63 @@ jobs:
           @interface IGMainFeedViewController : UIViewController
           @end
 
-          // --- 1. Beta Popup & Crash Guard (Without Keychain Collision) ---
+          // --- 1. Fix Sideload Keychain Persistence (Stops Logout on App Close) ---
+          static CFDictionaryRef sanitizeKeychainQuery(CFDictionaryRef query) {
+              if (!query) return NULL;
+              CFMutableDictionaryRef mutableQuery = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, query);
+              if (mutableQuery) {
+                  // Strip Meta's hardcoded TeamID access group so iOS saves tokens to this app's default keychain
+                  CFDictionaryRemoveValue(mutableQuery, kSecAttrAccessGroup);
+              }
+              return mutableQuery;
+          }
+
+          static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+          static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+              CFDictionaryRef clean = sanitizeKeychainQuery(attributes);
+              OSStatus status = orig_SecItemAdd(clean ?: attributes, result);
+              if (clean) CFRelease(clean);
+              return status;
+          }
+
+          static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+          static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+              CFDictionaryRef clean = sanitizeKeychainQuery(query);
+              OSStatus status = orig_SecItemCopyMatching(clean ?: query, result);
+              if (clean) CFRelease(clean);
+              return status;
+          }
+
+          static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+          static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+              CFDictionaryRef cleanQuery = sanitizeKeychainQuery(query);
+              CFDictionaryRef cleanAttrs = sanitizeKeychainQuery(attributesToUpdate);
+              OSStatus status = orig_SecItemUpdate(cleanQuery ?: query, cleanAttrs ?: attributesToUpdate);
+              if (cleanQuery) CFRelease(cleanQuery);
+              if (cleanAttrs) CFRelease(cleanAttrs);
+              return status;
+          }
+
+          static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
+          static OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
+              CFDictionaryRef clean = sanitizeKeychainQuery(query);
+              OSStatus status = orig_SecItemDelete(clean ?: query);
+              if (clean) CFRelease(clean);
+              return status;
+          }
+
+          // --- 2. Kill TestFlight Beta Check & Forced Crash ---
+          %hook NSBundle
+          - (NSURL *)appStoreReceiptURL {
+              // Pretend receipt is a normal App Store receipt instead of sandboxReceipt (TestFlight)
+              NSURL *orig = %orig;
+              if (orig && [orig.lastPathComponent isEqualToString:@"sandboxReceipt"]) {
+                  return [[orig URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"receipt"];
+              }
+              return orig;
+          }
+          %end
+
           %hook UIAlertController
           + (instancetype)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(UIAlertControllerStyle)preferredStyle {
               NSString *combined = [NSString stringWithFormat:@"%@ %@", title ?: @"", message ?: @""].lowercaseString;
@@ -106,17 +164,28 @@ jobs:
               orig_exit(status);
           }
 
+          static void (*orig__exit)(int);
+          static void hooked__exit(int status) {
+              if (status != 0) return;
+              orig__exit(status);
+          }
+
           static void (*orig_abort)(void);
           static void hooked_abort(void) {
               return;
           }
 
           %ctor {
+              MSHookFunction((void *)SecItemAdd, (void *)hooked_SecItemAdd, (void **)&orig_SecItemAdd);
+              MSHookFunction((void *)SecItemCopyMatching, (void *)hooked_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
+              MSHookFunction((void *)SecItemUpdate, (void *)hooked_SecItemUpdate, (void **)&orig_SecItemUpdate);
+              MSHookFunction((void *)SecItemDelete, (void *)hooked_SecItemDelete, (void **)&orig_SecItemDelete);
               MSHookFunction((void *)exit, (void *)hooked_exit, (void **)&orig_exit);
+              MSHookFunction((void *)_exit, (void *)hooked__exit, (void **)&orig__exit);
               MSHookFunction((void *)abort, (void *)hooked_abort, (void **)&orig_abort);
           }
 
-          // --- 2. Distraction Blocker ---
+          // --- 3. Distraction Blocker ---
           static BOOL isBlockedTabIdentifier(NSString *ident) {
               if (!ident) return NO;
               NSString *lower = ident.lowercaseString;
@@ -231,7 +300,7 @@ jobs:
                -f .theos/obj/InstaFocus.dylib \
                -n "InstaFocus" \
                -b "com.custom.instafocus" \
-               -u -w -e --overwrite
+               -u -w -e -g --overwrite
 
       - name: Upload Finished IPA
         uses: actions/upload-artifact@v4
