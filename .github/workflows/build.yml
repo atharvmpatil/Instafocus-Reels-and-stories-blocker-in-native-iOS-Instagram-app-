@@ -21,11 +21,6 @@ jobs:
           sdks-src: 'theos/sdks'
           sdks-branch: 'master'
 
-      - name: Download fishhook (Jailed iOS Keychain Hook)
-        run: |
-          curl -L https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c -o fishhook.c
-          curl -L https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h -o fishhook.h
-
       - name: Generate Tweak Files & Compile
         run: |
           cat << 'EOF' > control
@@ -47,7 +42,7 @@ jobs:
           include $(THEOS)/makefiles/common.mk
 
           TWEAK_NAME = InstaFocus
-          InstaFocus_FILES = Tweak.x fishhook.c
+          InstaFocus_FILES = Tweak.x
           InstaFocus_CFLAGS = -fobjc-arc
           InstaFocus_FRAMEWORKS = UIKit Foundation Security
 
@@ -58,7 +53,8 @@ jobs:
           #import <UIKit/UIKit.h>
           #import <Foundation/Foundation.h>
           #import <Security/Security.h>
-          #import "fishhook.h"
+          #import <substrate.h>
+          #import <unistd.h>
 
           // ================= CONFIGURATION =================
           #define HIDE_REELS_AND_EXPLORE_TABS YES
@@ -85,71 +81,94 @@ jobs:
           @interface IGMainFeedViewController : UIViewController
           @end
 
-          // --- 1. Jailed iOS Keychain Persistence Fix (via fishhook) ---
-          static CFDictionaryRef sanitizeKeychainQuery(CFDictionaryRef query) {
+          // --- 1. Real Sideload Keychain Fix (Replaces Meta's Access Group with AltStore's) ---
+          static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+          static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+          static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+          static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
+
+          static NSString *getAppKeychainAccessGroup(void) {
+              static NSString *cachedGroup = nil;
+              static dispatch_once_t onceToken;
+              dispatch_once(&onceToken, ^{
+                  NSDictionary *query = @{
+                      (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                      (__bridge id)kSecAttrAccount: @"instafocus_probe_key",
+                      (__bridge id)kSecAttrService: @"instafocus_probe_svc",
+                      (__bridge id)kSecReturnAttributes: @YES
+                  };
+                  CFTypeRef result = NULL;
+                  OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+                  if (status == errSecItemNotFound) {
+                      NSMutableDictionary *addQuery = [query mutableCopy];
+                      addQuery[(__bridge id)kSecValueData] = [@"1" dataUsingEncoding:NSUTF8StringEncoding];
+                      status = orig_SecItemAdd((__bridge CFDictionaryRef)addQuery, &result);
+                  }
+                  if (status == errSecSuccess && result && CFGetTypeID(result) == CFDictionaryGetTypeID()) {
+                      NSDictionary *dict = (__bridge NSDictionary *)result;
+                      cachedGroup = [dict[(__bridge id)kSecAttrAccessGroup] copy];
+                  }
+                  if (result) CFRelease(result);
+              });
+              return cachedGroup;
+          }
+
+          static CFDictionaryRef rewriteKeychainQuery(CFDictionaryRef query) {
               if (!query) return NULL;
               CFMutableDictionaryRef mutableQuery = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, query);
-              if (mutableQuery) {
-                  CFDictionaryRemoveValue(mutableQuery, kSecAttrAccessGroup);
+              if (mutableQuery && CFDictionaryContainsKey(mutableQuery, kSecAttrAccessGroup)) {
+                  NSString *realGroup = getAppKeychainAccessGroup();
+                  if (realGroup) {
+                      CFDictionarySetValue(mutableQuery, kSecAttrAccessGroup, (__bridge const void *)realGroup);
+                  } else {
+                      CFDictionaryRemoveValue(mutableQuery, kSecAttrAccessGroup);
+                  }
               }
               return mutableQuery;
           }
 
-          static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
           static OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
-              CFDictionaryRef clean = sanitizeKeychainQuery(attributes);
-              OSStatus status = orig_SecItemAdd(clean ?: attributes, result);
-              if (clean) CFRelease(clean);
+              CFDictionaryRef fixed = rewriteKeychainQuery(attributes);
+              OSStatus status = orig_SecItemAdd(fixed ?: attributes, result);
+              if (fixed) CFRelease(fixed);
               return status;
           }
 
-          static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
           static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-              CFDictionaryRef clean = sanitizeKeychainQuery(query);
-              OSStatus status = orig_SecItemCopyMatching(clean ?: query, result);
-              if (clean) CFRelease(clean);
+              CFDictionaryRef fixed = rewriteKeychainQuery(query);
+              OSStatus status = orig_SecItemCopyMatching(fixed ?: query, result);
+              if (fixed) CFRelease(fixed);
               return status;
           }
 
-          static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
           static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
-              CFDictionaryRef cleanQuery = sanitizeKeychainQuery(query);
-              CFDictionaryRef cleanAttrs = sanitizeKeychainQuery(attributesToUpdate);
-              OSStatus status = orig_SecItemUpdate(cleanQuery ?: query, cleanAttrs ?: attributesToUpdate);
-              if (cleanQuery) CFRelease(cleanQuery);
-              if (cleanAttrs) CFRelease(cleanAttrs);
+              CFDictionaryRef fixedQuery = rewriteKeychainQuery(query);
+              CFDictionaryRef fixedAttrs = rewriteKeychainQuery(attributesToUpdate);
+              OSStatus status = orig_SecItemUpdate(fixedQuery ?: query, fixedAttrs ?: attributesToUpdate);
+              if (fixedQuery) CFRelease(fixedQuery);
+              if (fixedAttrs) CFRelease(fixedAttrs);
               return status;
           }
 
-          static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
           static OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
-              CFDictionaryRef clean = sanitizeKeychainQuery(query);
-              OSStatus status = orig_SecItemDelete(clean ?: query);
-              if (clean) CFRelease(clean);
+              CFDictionaryRef fixed = rewriteKeychainQuery(query);
+              OSStatus status = orig_SecItemDelete(fixed ?: query);
+              if (fixed) CFRelease(fixed);
               return status;
           }
 
-          %ctor {
-              struct rebinding rebs[] = {
-                  {"SecItemAdd", (void *)hooked_SecItemAdd, (void **)&orig_SecItemAdd},
-                  {"SecItemCopyMatching", (void *)hooked_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching},
-                  {"SecItemUpdate", (void *)hooked_SecItemUpdate, (void **)&orig_SecItemUpdate},
-                  {"SecItemDelete", (void *)hooked_SecItemDelete, (void **)&orig_SecItemDelete}
-              };
-              rebind_symbols(rebs, 4);
-          }
-
-          // --- 2. Hide AltStore Provisioning File & Fix App Groups ---
+          // --- 2. Fix App Group Storage & Kill TestFlight/Beta Detection at the Source ---
           %hook NSFileManager
           - (BOOL)fileExistsAtPath:(NSString *)path {
-              if (path && [path containsString:@"embedded.mobileprovision"]) {
+              if (path && [path.lastPathComponent isEqualToString:@"embedded.mobileprovision"]) {
                   return NO;
               }
               return %orig;
           }
 
           - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
-              if (path && [path containsString:@"embedded.mobileprovision"]) {
+              if (path && [path.lastPathComponent isEqualToString:@"embedded.mobileprovision"]) {
+                  if (isDirectory) *isDirectory = NO;
                   return NO;
               }
               return %orig;
@@ -192,6 +211,13 @@ jobs:
               return orig;
           }
           %end
+
+          %ctor {
+              MSHookFunction((void *)SecItemAdd, (void *)hooked_SecItemAdd, (void **)&orig_SecItemAdd);
+              MSHookFunction((void *)SecItemCopyMatching, (void *)hooked_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
+              MSHookFunction((void *)SecItemUpdate, (void *)hooked_SecItemUpdate, (void **)&orig_SecItemUpdate);
+              MSHookFunction((void *)SecItemDelete, (void *)hooked_SecItemDelete, (void **)&orig_SecItemDelete);
+          }
 
           // --- 3. Distraction Blocker ---
           static BOOL isBlockedTabIdentifier(NSString *ident) {
