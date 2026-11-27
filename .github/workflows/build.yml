@@ -21,12 +21,17 @@ jobs:
           sdks-src: 'theos/sdks'
           sdks-branch: 'master'
 
+      - name: Download fishhook (Jailed iOS Keychain Hook)
+        run: |
+          curl -L https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.c -o fishhook.c
+          curl -L https://raw.githubusercontent.com/facebook/fishhook/main/fishhook.h -o fishhook.h
+
       - name: Generate Tweak Files & Compile
         run: |
           cat << 'EOF' > control
           Package: com.custom.instafocus
           Name: InstaFocus
-          Version: 1.0.4
+          Version: 1.0.5
           Architecture: iphoneos-arm64
           Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
           Maintainer: You
@@ -42,7 +47,7 @@ jobs:
           include $(THEOS)/makefiles/common.mk
 
           TWEAK_NAME = InstaFocus
-          InstaFocus_FILES = Tweak.x
+          InstaFocus_FILES = Tweak.x fishhook.c
           InstaFocus_CFLAGS = -fobjc-arc
           InstaFocus_FRAMEWORKS = UIKit Foundation Security
 
@@ -53,8 +58,7 @@ jobs:
           #import <UIKit/UIKit.h>
           #import <Foundation/Foundation.h>
           #import <Security/Security.h>
-          #import <substrate.h>
-          #import <unistd.h>
+          #import "fishhook.h"
 
           // ================= CONFIGURATION =================
           #define HIDE_REELS_AND_EXPLORE_TABS YES
@@ -81,21 +85,7 @@ jobs:
           @interface IGMainFeedViewController : UIViewController
           @end
 
-          // --- 1. Fix Login Persistence (App Groups + Keychain) ---
-          %hook NSFileManager
-          - (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
-              NSURL *orig = %orig;
-              if (orig) return orig;
-              // Redirect blocked Meta App Group storage to a local folder inside this app's sandbox
-              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
-              NSString *baseDir = paths.firstObject;
-              NSString *safeGroup = groupIdentifier ?: @"default_group";
-              NSString *groupPath = [[baseDir stringByAppendingPathComponent:@"AppGroups"] stringByAppendingPathComponent:safeGroup];
-              [[NSFileManager defaultManager] createDirectoryAtPath:groupPath withIntermediateDirectories:YES attributes:nil error:nil];
-              return [NSURL fileURLWithPath:groupPath isDirectory:YES];
-          }
-          %end
-
+          // --- 1. Jailed iOS Keychain Persistence Fix (via fishhook) ---
           static CFDictionaryRef sanitizeKeychainQuery(CFDictionaryRef query) {
               if (!query) return NULL;
               CFMutableDictionaryRef mutableQuery = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, query);
@@ -139,10 +129,46 @@ jobs:
               return status;
           }
 
-          // --- 2. Kill "Update Instagram Beta" / TestFlight Detection ---
+          %ctor {
+              struct rebinding rebs[] = {
+                  {"SecItemAdd", (void *)hooked_SecItemAdd, (void **)&orig_SecItemAdd},
+                  {"SecItemCopyMatching", (void *)hooked_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching},
+                  {"SecItemUpdate", (void *)hooked_SecItemUpdate, (void **)&orig_SecItemUpdate},
+                  {"SecItemDelete", (void *)hooked_SecItemDelete, (void **)&orig_SecItemDelete}
+              };
+              rebind_symbols(rebs, 4);
+          }
+
+          // --- 2. Hide AltStore Provisioning File & Fix App Groups ---
+          %hook NSFileManager
+          - (BOOL)fileExistsAtPath:(NSString *)path {
+              if (path && [path containsString:@"embedded.mobileprovision"]) {
+                  return NO;
+              }
+              return %orig;
+          }
+
+          - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
+              if (path && [path containsString:@"embedded.mobileprovision"]) {
+                  return NO;
+              }
+              return %orig;
+          }
+
+          - (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+              NSURL *orig = %orig;
+              if (orig) return orig;
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+              NSString *baseDir = paths.firstObject;
+              NSString *safeGroup = groupIdentifier ?: @"default_group";
+              NSString *groupPath = [[baseDir stringByAppendingPathComponent:@"AppGroups"] stringByAppendingPathComponent:safeGroup];
+              [[NSFileManager defaultManager] createDirectoryAtPath:groupPath withIntermediateDirectories:YES attributes:nil error:nil];
+              return [NSURL fileURLWithPath:groupPath isDirectory:YES];
+          }
+          %end
+
           %hook NSBundle
           - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext {
-              // Hide AltStore's embedded.mobileprovision so Instagram thinks this is an App Store build
               if (([name isEqualToString:@"embedded"] && [ext isEqualToString:@"mobileprovision"]) ||
                   [name isEqualToString:@"embedded.mobileprovision"]) {
                   return nil;
@@ -166,58 +192,6 @@ jobs:
               return orig;
           }
           %end
-
-          static BOOL viewContainsBetaText(UIView *view) {
-              if (!view) return NO;
-              if ([view isKindOfClass:[UILabel class]]) {
-                  NSString *txt = ((UILabel *)view).text.lowercaseString;
-                  if ([txt containsString:@"instagram beta"] || [txt containsString:@"using testflight"]) {
-                      return YES;
-                  }
-              }
-              for (UIView *sub in view.subviews) {
-                  if (viewContainsBetaText(sub)) return YES;
-              }
-              return NO;
-          }
-
-          %hook UIViewController
-          - (void)viewDidAppear:(BOOL)animated {
-              %orig;
-              NSString *cls = NSStringFromClass([self class]).lowercaseString;
-              if ([cls containsString:@"dogfood"] || [cls containsString:@"beta"] || [cls containsString:@"testflight"] || viewContainsBetaText(self.view)) {
-                  [self dismissViewControllerAnimated:NO completion:nil];
-                  self.view.hidden = YES;
-              }
-          }
-          %end
-
-          static void (*orig_exit)(int);
-          static void hooked_exit(int status) {
-              if (status != 0) return;
-              orig_exit(status);
-          }
-
-          static void (*orig__exit)(int);
-          static void hooked__exit(int status) {
-              if (status != 0) return;
-              orig__exit(status);
-          }
-
-          static void (*orig_abort)(void);
-          static void hooked_abort(void) {
-              return;
-          }
-
-          %ctor {
-              MSHookFunction((void *)SecItemAdd, (void *)hooked_SecItemAdd, (void **)&orig_SecItemAdd);
-              MSHookFunction((void *)SecItemCopyMatching, (void *)hooked_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
-              MSHookFunction((void *)SecItemUpdate, (void *)hooked_SecItemUpdate, (void **)&orig_SecItemUpdate);
-              MSHookFunction((void *)SecItemDelete, (void *)hooked_SecItemDelete, (void **)&orig_SecItemDelete);
-              MSHookFunction((void *)exit, (void *)hooked_exit, (void **)&orig_exit);
-              MSHookFunction((void *)_exit, (void *)hooked__exit, (void **)&orig__exit);
-              MSHookFunction((void *)abort, (void *)hooked_abort, (void **)&orig_abort);
-          }
 
           // --- 3. Distraction Blocker ---
           static BOOL isBlockedTabIdentifier(NSString *ident) {
