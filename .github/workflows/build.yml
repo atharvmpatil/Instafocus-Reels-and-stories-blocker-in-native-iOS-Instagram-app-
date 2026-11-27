@@ -21,8 +21,155 @@ jobs:
           sdks-src: 'theos/sdks'
           sdks-branch: 'master'
 
-      - name: Compile InstaFocus.dylib
+      - name: Generate Tweak Files & Compile
         run: |
+          cat << 'EOF' > control
+          Package: com.custom.instafocus
+          Name: InstaFocus
+          Version: 1.0.0
+          Architecture: iphoneos-arm64
+          Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
+          Maintainer: You
+          Author: You
+          Section: Tweaks
+          EOF
+
+          cat << 'EOF' > Makefile
+          TARGET := iphone:clang:latest:15.0
+          ARCHS = arm64
+          INSTALL_TARGET_PROCESSES = Instagram
+
+          include $(THEOS)/makefiles/common.mk
+
+          TWEAK_NAME = InstaFocus
+          InstaFocus_FILES = Tweak.x
+          InstaFocus_CFLAGS = -fobjc-arc
+          InstaFocus_FRAMEWORKS = UIKit Foundation
+
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          EOF
+
+          cat << 'EOF' > Tweak.x
+          #import <UIKit/UIKit.h>
+
+          // ================= CONFIGURATION =================
+          #define HIDE_REELS_AND_EXPLORE_TABS YES
+          #define HIDE_STORIES_TRAY           YES
+          #define DISABLE_REELS_SCROLLING     YES
+          #define HIDE_ENTIRE_FEED            NO
+          // =================================================
+
+          @interface IGTabBarButton : UIView
+          @end
+
+          @interface UITabBarButton : UIView
+          @end
+
+          @interface IGStoryTraySectionController : NSObject
+          @end
+
+          @interface IGStoryTrayCollectionViewCell : UICollectionViewCell
+          @end
+
+          @interface IGSundialFeedViewController : UIViewController
+          @end
+
+          @interface IGMainFeedViewController : UIViewController
+          @end
+
+          static BOOL isBlockedTabIdentifier(NSString *ident) {
+              if (!ident) return NO;
+              NSString *lower = ident.lowercaseString;
+              return [lower containsString:@"clips"] ||
+                     [lower containsString:@"reel"] ||
+                     [lower containsString:@"explore"] ||
+                     [lower containsString:@"search"];
+          }
+
+          static void lockScrollViewsInView(UIView *view) {
+              for (UIView *sub in view.subviews) {
+                  if ([sub isKindOfClass:[UIScrollView class]]) {
+                      UIScrollView *sv = (UIScrollView *)sub;
+                      if (sv.isPagingEnabled || sv.contentSize.height > sv.bounds.size.height) {
+                          sv.scrollEnabled = NO;
+                          sv.bounces = NO;
+                      }
+                  }
+                  lockScrollViewsInView(sub);
+              }
+          }
+
+          %hook IGTabBarButton
+          - (void)layoutSubviews {
+              %orig;
+              if (HIDE_REELS_AND_EXPLORE_TABS && isBlockedTabIdentifier(self.accessibilityIdentifier)) {
+                  self.hidden = YES;
+                  self.userInteractionEnabled = NO;
+                  self.alpha = 0.0;
+              }
+          }
+          %end
+
+          %hook UITabBarButton
+          - (void)layoutSubviews {
+              %orig;
+              if (HIDE_REELS_AND_EXPLORE_TABS && isBlockedTabIdentifier(self.accessibilityIdentifier)) {
+                  self.hidden = YES;
+                  self.userInteractionEnabled = NO;
+              }
+          }
+          %end
+
+          %hook IGStoryTraySectionController
+          - (CGSize)sizeForItemAtIndex:(NSInteger)index {
+              if (HIDE_STORIES_TRAY) {
+                  return CGSizeZero;
+              }
+              return %orig;
+          }
+          %end
+
+          %hook IGStoryTrayCollectionViewCell
+          - (void)didMoveToWindow {
+              %orig;
+              if (HIDE_STORIES_TRAY) {
+                  self.hidden = YES;
+                  self.alpha = 0.0;
+                  self.userInteractionEnabled = NO;
+              }
+          }
+          %end
+
+          %hook IGSundialFeedViewController
+          - (void)viewDidAppear:(BOOL)animated {
+              %orig;
+              if (DISABLE_REELS_SCROLLING) {
+                  lockScrollViewsInView(self.view);
+              }
+          }
+
+          - (void)viewDidLayoutSubviews {
+              %orig;
+              if (DISABLE_REELS_SCROLLING) {
+                  lockScrollViewsInView(self.view);
+              }
+          }
+          %end
+
+          %hook IGMainFeedViewController
+          - (void)viewDidLayoutSubviews {
+              %orig;
+              if (HIDE_ENTIRE_FEED) {
+                  for (UIView *sub in self.view.subviews) {
+                      if ([sub isKindOfClass:[UICollectionView class]]) {
+                          sub.hidden = YES;
+                      }
+                  }
+              }
+          }
+          %end
+          EOF
+
           make FINALPACKAGE=1
           ls -lh .theos/obj/InstaFocus.dylib
 
