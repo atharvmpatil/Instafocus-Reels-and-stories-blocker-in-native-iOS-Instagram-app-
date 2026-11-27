@@ -1,0 +1,8 @@
+Package: com.custom.instafocus
+Name: InstaFocus
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Distraction-free Instagram (DMs + optional clean feed, no Reels/Stories)
+Maintainer: You
+Author: You
+Section: Tweaks
