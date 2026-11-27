@@ -1,0 +1,53 @@
+name: Build InstaFocus IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: waruhachi/theos-action@v2.6.6
+        with:
+          theos-src: 'theos/theos'
+          theos-branch: 'master'
+          sdks-src: 'theos/sdks'
+          sdks-branch: 'master'
+
+      - name: Compile InstaFocus.dylib
+        run: |
+          make FINALPACKAGE=1
+          ls -lh .theos/obj/InstaFocus.dylib
+
+      - name: Install cyan (pyzule-rw)
+        run: |
+          pip3 install --break-system-packages --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Download Base Instagram IPA from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download base-ipa -p "*.ipa" -O instagram.ipa
+          ls -lh instagram.ipa
+
+      - name: Inject Tweak & Prepare for AltStore
+        run: |
+          cyan -i instagram.ipa \
+               -o InstaFocus.ipa \
+               -f .theos/obj/InstaFocus.dylib \
+               -n "InstaFocus" \
+               -b "com.custom.instafocus" \
+               -u -w -e --overwrite
+
+      - name: Upload Finished IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstaFocus-IPA
+          path: InstaFocus.ipa
